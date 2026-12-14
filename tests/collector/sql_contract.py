@@ -28,6 +28,11 @@ try:
     lab.sql('grant all on public.status_runs,public.status_samples,public.health_runs,public.health_history to service_role; grant usage,select on all sequences in schema public to service_role;')
     lab.sql((root/'supabase/migrations/20260913100307_status_atomic_collector.sql').read_text())
     lab.sql((root/'supabase/migrations/20261114000000_status_expect_default.sql').read_text())
+    lab.sql((root/'supabase/migrations/20261214010000_status_capacity_retention.sql').read_text())
+    lab.sql((root/'supabase/migrations/20261214020000_status_prune_function.sql').read_text())
+    # Prune executes DELETEs as the pg_cron owner in production (invoker
+    # rights); the fixture caller needs the same capability via service_role.
+    lab.sql('grant delete on public.status_probe_batches,public.status_samples,public.health_runs,public.health_history to service_role;')
     assert lab.value("select json_build_array(has_function_privilege('anon','public.rls_auto_enable()','execute'),has_function_privilege('authenticated','public.rls_auto_enable()','execute'))")==[False,False]
     lab.sql('create table public.fixture_auto_rls_proof(id integer)')
     assert lab.value("select to_json(relrowsecurity) from pg_class where oid='public.fixture_auto_rls_proof'::regclass")
@@ -102,6 +107,59 @@ try:
         assert time.monotonic()-started<2
         holding.result()
     checked('claim and rebuild yield promptly to a held row lock')
+    lab.sql("insert into public.status_collector_leases(runner,targets,enabled,capacity_limit_bytes) values ('github-actions',"+lab.json_literal(targets)+",true,400000000)")
+    capacity=svc("select public.status_capacity_report()")
+    assert capacity['cap_bytes']==400000000 and capacity['lease_enabled'] is True and capacity['db_bytes']>0 and capacity['pct_of_cap']>=0 and capacity['last_batch_at'] is not None
+    for role in ['anon','authenticated']:
+        for operation in ["select public.status_capacity_report()", "select public.prune_status_data(400,1000,true)"]:
+            denied=lab.sql('set role '+role+'; '+operation,check=False)
+            assert denied.returncode and 'permission denied' in denied.stderr
+    checked('capacity report is service-role only and reads the github-actions lease')
+    floor=lab.sql("set role service_role; select public.prune_status_data(179,1000,true)",check=False)
+    assert floor.returncode and 'safety floor' in floor.stderr
+    checked('retention below the 180-day floor is refused')
+    lab.sql("""
+      insert into public.status_probe_batches(runner,slot,token,first_checked_at,last_checked_at,target_config_hash,records)
+      select 'fixture', now()-interval '200 days'-make_interval(days=>g), gen_random_uuid(),
+             now()-interval '200 days'-make_interval(days=>g), now()-interval '200 days'-make_interval(days=>g),
+             (select hash from public.status_target_configs limit 1), '[{"t":"2000-01-01T00:00:00Z","id":"alpha","s":200,"ms":1}]'::jsonb
+      from generate_series(0,2) g;
+      insert into public.status_probe_batches(runner,slot,token,first_checked_at,last_checked_at,target_config_hash,records)
+      values ('fixture', now()-interval '10 days', gen_random_uuid(), now()-interval '10 days', now()-interval '10 days',
+              (select hash from public.status_target_configs limit 1), '[{"t":"2000-01-01T00:00:00Z","id":"alpha","s":200,"ms":1}]'::jsonb);
+      insert into public.status_samples(runner,checked_at,target_id,status,ms)
+      select 'fixture', now()-interval '200 days'-make_interval(days=>g), 'alpha', 200, 1 from generate_series(0,2) g;
+      insert into public.status_samples(runner,checked_at,target_id,status,ms)
+      values ('fixture', now()-interval '10 days', 'alpha', 200, 1);
+      insert into public.health_runs(runner,generated_at,standard_version,repo_count,report)
+      select 'fixture', now()-interval '200 days'-make_interval(days=>g), 'fixture', 1, '{}'::jsonb from generate_series(0,2) g;
+      insert into public.health_runs(runner,generated_at,standard_version,repo_count,report)
+      values ('fixture', now()-interval '10 days', 'fixture', 1, '{}'::jsonb);
+      insert into public.health_history(d,org_score,repos,compliant)
+      select (current_date-200-g), 1, 1, 1 from generate_series(0,2) g;
+      insert into public.health_history(d,org_score,repos,compliant) values (current_date-10, 1, 1, 1);
+    """)
+    seeded=lab.value("select json_build_array((select count(*) from public.status_probe_batches),(select count(*) from public.status_samples),(select count(*) from public.health_runs),(select count(*) from public.health_history))")
+    assert seeded[0]>=5
+    dry=svc("select public.prune_status_data(180,2,true)")
+    assert dry['dry_run'] is True and dry['batches_deleted']>=3 and dry['samples_deleted']>=3 and dry['health_runs_deleted']>=3 and dry['health_history_deleted']>=3
+    assert lab.value("select json_build_array((select count(*) from public.status_probe_batches),(select count(*) from public.status_samples),(select count(*) from public.health_runs),(select count(*) from public.health_history))")==seeded
+    checked('prune dry-run reports aged rows in all four tables without deleting')
+    pruned=svc("select public.prune_status_data(180,2,false)")
+    assert pruned['dry_run'] is False and pruned['batches_deleted']>=3 and pruned['samples_deleted']>=3
+    remaining=lab.value("select json_build_array("
+      "(select count(*) from public.status_probe_batches where first_checked_at < now()-interval '180 days'),"
+      "(select count(*) from public.status_probe_batches where first_checked_at >= now()-interval '180 days'),"
+      "(select count(*) from public.status_samples where checked_at < now()-interval '180 days'),"
+      "(select count(*) from public.health_runs where generated_at < now()-interval '180 days'),"
+      "(select count(*) from public.health_history where d < current_date-180),"
+      "(select count(*) from public.status_current),(select count(*) from public.status_collector_leases))")
+    assert remaining[0]==0 and remaining[2]==0 and remaining[3]==0 and remaining[4]==0 and remaining[1]>=2 and remaining[5]==1 and remaining[6]==2
+    logged=lab.value("select json_build_array(retention_days,dry_run) from public.status_prune_log order by id desc limit 1")
+    assert logged==[180,False]
+    fetched_after=svc("select json_agg(r order by target_id) from public.status_raw_window('fixture',now()-interval '1 hour',now()+interval '1 hour') r")
+    assert len(fetched_after)==2
+    checked('chunked prune removes only aged rows, keeps young rows, projection, leases and the live window')
     report['stage']='passed'
 except Exception as error:
     report.update(stage='failed',error_type=type(error).__name__,error=str(error));raise

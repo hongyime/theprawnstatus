@@ -42,4 +42,9 @@ begin
   perform public.rebuild_status_projection(''github-actions'');
 end $status_job$;
 ',current_database(),active:=false);
+-- Retention pruning (SPEC-storage-robustness.md): monthly, 400 days.
+-- Created inactive here like the other jobs; production was activated
+-- 2026-12-14 by owner decision. The prune function is single-transaction
+-- and chunked; it refuses retention below 180 days and logs every run.
+select cron.schedule_in_database('status-retention-monthly','15 4 1 * *','select public.prune_status_data(400, 1000, false);',current_database(),active:=false);
 commit;

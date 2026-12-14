@@ -101,3 +101,26 @@ batches and completed in a 0.5-second management API round trip at the initial s
 The pg_net extension namespace currently produces a public-extension advisor
 warning, and this version is non-relocatable. Retain its queue/response evidence
 while reviewing that warning; do not drop the extension as an automatic fix.
+
+## Retention and capacity alerting
+
+Owner decisions 2026-12-13 (see `SPEC-storage-robustness.md`): prune at 400 days
+with destruction accepted (no archive), stay at the 5-minute cadence, and alert
+via GitHub. Implemented in migrations `20261214010000` (capacity report RPC,
+prune log) and `20261214020000` (prune as a single-transaction chunked function —
+a COMMIT-ing procedure cannot run under pg_cron, verified in production).
+
+- `status_capacity_report()` (service_role only) returns database bytes, percent
+  of the 400 MB cap, lease state, last batch/health times, and a batch-based
+  projection. The weekly `capacity-check` workflow calls it, opens/updates one
+  tracking issue at ≥70% of cap, and fails the job at ≥87.5%.
+- `prune_status_data(400, 1000, false)` deletes batches, legacy samples, health
+  runs, and health history older than the retention in ≤1,000-row chunks and
+  logs every run (dry or real) to `status_prune_log`. Retention below 180 days
+  is refused in SQL. The monthly `status-retention-monthly` cron (04:15 UTC on
+  the 1st) is active and deletes nothing until the oldest data passes 400 days.
+  The 90-day display window is therefore always fully retained.
+- The capacity guard still measures `pg_database_size`, matching the provider
+  billing metric. Pruning relies on autovacuum reclaiming dead space for reuse
+  at the monthly cadence; `VACUUM FULL` is a manual option only if file size
+  ever diverges noticeably from live bytes.

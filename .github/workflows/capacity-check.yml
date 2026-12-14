@@ -1,0 +1,95 @@
+name: capacity-check
+
+# Weekly guard against the silent 400 MB collector cliff
+# (SPEC-storage-robustness.md, Option 2). Reads the service-role-only
+# status_capacity_report RPC; opens/updates one tracking issue at >=70% of
+# the cap and fails the job at >=87.5% so the owner is alerted.
+
+on:
+  schedule:
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: capacity-check
+  cancel-in-progress: false
+
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch capacity report and evaluate thresholds
+        run: |
+          report="$(curl --fail --silent --show-error --max-time 30 --retry 2 \
+            --request POST "$SUPABASE_URL/rest/v1/rpc/status_capacity_report" \
+            --header "apikey: $SUPABASE_SECRET_KEY" \
+            --header "Authorization: Bearer $SUPABASE_SECRET_KEY" \
+            --header 'Content-Type: application/json' \
+            --data '{}')"
+          REPORT_JSON="$report" python3 - <<'PY'
+          # BEGIN capacity_logic
+          import json
+          import os
+          import subprocess
+          import sys
+
+          report = json.loads(os.environ["REPORT_JSON"])
+          pct = float(report["pct_of_cap"])
+          db_mb = report["db_bytes"] / 1_000_000
+          cap_mb = report["cap_bytes"] / 1_000_000
+          days = report.get("projected_days_to_cap")
+          summary = (
+              f"DB {db_mb:.1f} MB of {cap_mb:.0f} MB cap ({pct:.1f}%). "
+              f"Lease enabled: {report['lease_enabled']}. "
+              f"Last batch: {report.get('last_batch_at')}. "
+              f"Projected days to cap (batches only): {days}."
+          )
+          print(summary)
+
+          WARN_PCT = 70.0
+          CRIT_PCT = 87.5
+          TITLE = "Storage capacity watch"
+
+          if pct < WARN_PCT:
+              print("Below alert threshold; nothing to do.")
+              sys.exit(0)
+
+          body = (
+              f"Database size crossed {pct:.1f}% of the 400 MB collector cap "
+              f"({db_mb:.1f} MB used).\n\n{summary}\n\n"
+              "Next steps: check org-wide Supabase usage (the 500 MB free quota "
+              "sums all projects), then consider enabling retention pruning "
+              "(see SPEC-storage-robustness.md). This issue is updated weekly "
+              "by the capacity-check workflow while above 70%."
+          )
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
+
+          existing = gh(
+              "issue", "list", "--state", "open", "--limit", "5",
+              "--search", f'"{TITLE}" in:title', "--json", "number,title",
+          )
+          matches = [i for i in json.loads(existing) if i["title"] == TITLE]
+          if matches:
+              gh("issue", "comment", str(matches[0]["number"]), "--body", body)
+              print(f"Updated tracking issue #{matches[0]['number']}.")
+          else:
+              url = gh("issue", "create", "--title", TITLE, "--body", body).strip()
+              print(f"Created tracking issue: {url}")
+
+          if pct >= CRIT_PCT:
+              print(f"::error::Database at {pct:.1f}% of cap (>= {CRIT_PCT}%); pruning decision needed before the 400 MB cliff.")
+              sys.exit(1)
+          print(f"::warning::Database at {pct:.1f}% of cap (>= {WARN_PCT}%).")
+          # END capacity_logic
+          PY
