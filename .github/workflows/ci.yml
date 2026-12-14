@@ -17,7 +17,10 @@ concurrency:
 jobs:
   build:
     name: Build
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.59.1 cannot install Chromium on ubuntu-26.04,
+    # which is what ubuntu-latest now resolves to. Revisit when the pinned
+    # Playwright version supports newer runners.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       NODE_OPTIONS: --max-old-space-size=2048
