@@ -25,7 +25,7 @@ __pycache__/
 
 .env*
 
-# AI / editor dot directories (managed via sourcerepo)
+# AI / editor dot directories (managed via theprawnsource)
 .*
 !.github/
 !.agents/
@@ -59,4 +59,5 @@ __pycache__/
 skills/
 skills-lock.json
 docs/
-# End AI / editor dot directories (managed via sourcerepo)
+# End AI / editor dot directories (managed via theprawnsource)
+lefthook-local.yml
