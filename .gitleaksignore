@@ -1,0 +1,3 @@
+# Verified non-secrets (2027-01-01 Wave 3 triage). Fingerprints only.
+4e03491a5748a03da58e533880f4c86fabd07acb:tests/collector/http_contract.py:generic-api-key:122
+c7bee4b9c7bed5ca57bf187a11ffcd69044643cf:.agents/handoffs/status-scheduler-20260913.json:generic-api-key:72
